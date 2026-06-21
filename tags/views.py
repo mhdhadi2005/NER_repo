@@ -1,1210 +1,900 @@
-from django.shortcuts import render,redirect
-from django.http import JsonResponse
-from django.contrib.auth import authenticate,login,logout
+from django.shortcuts import render, redirect
+from django.http import JsonResponse, FileResponse, HttpResponseBadRequest
+from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib.admin.views.decorators import staff_member_required
 from django.contrib.auth.models import User
-from .models import TagManager,Annotators
+from django.shortcuts import get_object_or_404
 from django.core.files.storage import default_storage
 from django.conf import settings
-from django.http import JsonResponse, FileResponse, HttpResponseBadRequest
+from .models import TagManager, Annotators, Validators
+
 import json
 import os
-from django.shortcuts import get_object_or_404
+import re
 import pandas as pd
 import requests
-import re
+import traceback
 from datetime import datetime, timezone
-from .models import TagManager,Annotators, Validators
 
-# Define the API endpoint for ner model
-url = "http://127.0.0.1:8002/predict"
-url_learn = "http://127.0.0.1:8002/learn"
-url_fin = "http://127.0.0.1:8004/predict"
-url_med = "http://127.0.0.1:8006/predict"
 
+# ---------------------------------------------------------------------------
+# NER model endpoints
+# ---------------------------------------------------------------------------
+URL_GEN = "http://127.0.0.1:8002/predict"
+URL_GEN_LEARN = "http://127.0.0.1:8002/learn"
+URL_FIN = "http://127.0.0.1:8004/predict"
+URL_MED = "http://127.0.0.1:8006/predict"
+
+# ---------------------------------------------------------------------------
+# Directory helpers
+# ---------------------------------------------------------------------------
+RESULTS_DIR = os.path.join(settings.BASE_DIR, 'output')
+
+DOMAIN_CONFIG = {
+    'Gen': {
+        'text_dir':    os.path.join(settings.BASE_DIR, 'tagproject', 'text_files'),
+        'picked_json': os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files.json'),
+        'results_file': os.path.join(settings.BASE_DIR, 'tagproject', 'results', 'annotations_gen.xlsx'),
+        'final_file':  os.path.join(settings.BASE_DIR, 'output', 'final_gen.xlsx'),
+        'url':         URL_GEN,
+    },
+    'Med': {
+        'text_dir':    os.path.join(settings.BASE_DIR, 'tagproject', 'text_files_med'),
+        'picked_json': os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files_med.json'),
+        'results_file': os.path.join(settings.BASE_DIR, 'tagproject', 'results', 'annotations_med.xlsx'),
+        'final_file':  os.path.join(settings.BASE_DIR, 'output', 'final_med.xlsx'),
+        'url':         URL_MED,
+    },
+    'Fin': {
+        'text_dir':    os.path.join(settings.BASE_DIR, 'tagproject', 'text_files_fin'),
+        'picked_json': os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files_fin.json'),
+        'results_file': os.path.join(settings.BASE_DIR, 'tagproject', 'results', 'annotations_fin.xlsx'),
+        'final_file':  os.path.join(settings.BASE_DIR, 'output', 'final_fin.xlsx'),
+        'url':         URL_FIN,
+    },
+}
+
+
+def _get_domain_cfg(domain):
+    """Return config dict for a domain, defaulting to Gen."""
+    return DOMAIN_CONFIG.get(domain, DOMAIN_CONFIG['Gen'])
+
+
+def _load_picked(picked_json_path):
+    """Load picked-files JSON, returning an empty dict if missing/corrupt."""
+    if not os.path.exists(picked_json_path):
+        return {}
+    try:
+        with open(picked_json_path, 'r') as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_picked(picked_json_path, data):
+    os.makedirs(os.path.dirname(picked_json_path), exist_ok=True)
+    with open(picked_json_path, 'w') as f:
+        json.dump(data, f, indent=2)
+
+
+def _permanent_picked_files(picked_data):
+    """Return set of filenames that were permanently submitted."""
+    return {k for k, v in picked_data.items() if v.get('permanent', False)}
+
+
+def _call_ner(url, content):
+    """POST content to NER service, return tag list or [] on failure."""
+    try:
+        response = requests.post(url, json={"paragraph": content}, timeout=10)
+        if response.status_code == 200:
+            return response.json()
+    except Exception as e:
+        print(f"NER call failed: {e}")
+    return []
+
+
+def _next_available_file(text_dir, picked_data, skipped=None):
+    """
+    Return (filename, content) for the next unprocessed, unskipped file,
+    or (None, None) if none remain.
+
+    Only *permanently* submitted files are excluded from the pool.
+    Temporarily-picked files (opened but not submitted) are re-eligible.
+    """
+    skipped = skipped or set()
+    permanent = _permanent_picked_files(picked_data)
+
+    all_files = sorted(f for f in os.listdir(text_dir) if f.endswith('.txt'))
+    remaining = [f for f in all_files if f not in permanent and f not in skipped]
+
+    if not remaining:
+        return None, None
+
+    next_file = remaining[0]
+    file_path = os.path.join(text_dir, next_file)
+    with open(file_path, 'r', encoding='utf-8') as fh:
+        content = fh.read()
+    return next_file, content
+
+
+def _mark_picked_temp(picked_data, filename):
+    """Record a file as temporarily picked (opened, not yet submitted)."""
+    if filename not in picked_data or not picked_data[filename].get('permanent'):
+        picked_data[filename] = {
+            'picked_at': datetime.now(timezone.utc).isoformat(),
+            'permanent': False,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Page views
+# ---------------------------------------------------------------------------
 
 @login_required(login_url='')
 def home(request):
-    tag_manager = TagManager.get_instance()
-    return render(request, 'tags/home.html', {'tags': tag_manager.tags ,'tags2': tag_manager.tags_med,'tags3':tag_manager.tags_fin})
+    tm = TagManager.get_instance()
+    return render(request, 'tags/home.html', {
+        'tags': tm.tags,
+        'tags2': tm.tags_med,
+        'tags3': tm.tags_fin,
+    })
+
 
 @login_required(login_url='')
 def domain(request):
     return render(request, 'tags/domain.html')
 
+
 @login_required(login_url='')
 def inference(request):
-    tag_manager = TagManager.get_instance()
-    return render(request, 'tags/inference.html', {'tags': tag_manager.tags,'tags2': tag_manager.tags_med,'tags3':tag_manager.tags_fin})
+    tm = TagManager.get_instance()
+    return render(request, 'tags/inference.html', {
+        'tags': tm.tags,
+        'tags2': tm.tags_med,
+        'tags3': tm.tags_fin,
+    })
+
 
 @staff_member_required
 @login_required(login_url='')
 def adminhome(request):
-    tag_manager = TagManager.get_instance()
-    return render(request, 'tags/adminhome.html', {'tags': tag_manager.tags,'tags2': tag_manager.tags_med,'tags3':tag_manager.tags_fin})
-
-@csrf_exempt
-def add_tag(request):
-    if request.method == 'POST':
-        tag_manager = TagManager.get_instance()
-        data = json.loads(request.body.decode("utf-8"))
-        new_tag = data.get('tag')
-        print("ne tag:",new_tag)
-        category = data.get('category')
-        print("ne cat:",category)
-        if new_tag and new_tag not in tag_manager.tags and category=="Gen":
-            tag_manager.tags.append(new_tag)
-            tag_manager.save()
-            return JsonResponse({'status': 'success', 'tags': tag_manager.tags})
-        elif new_tag and new_tag not in tag_manager.tags_med and category=="Med":
-            tag_manager.tags_med.append(new_tag)
-            tag_manager.save()
-            print(tag_manager.tags_med)
-            return JsonResponse({'status': 'success', 'tags': tag_manager.tags_med})
-        elif new_tag and new_tag not in tag_manager.tags_fin and category=="Fin":
-            tag_manager.tags_fin.append(new_tag)
-            tag_manager.save()
-            print(tag_manager.tags_fin)
-            return JsonResponse({'status': 'success', 'tags': tag_manager.tags_fin})
-
-    return JsonResponse({'status': 'error'})
-
-# Create your views here.
-@csrf_exempt
-def clear_tags(request):
-    if request.method == 'POST':
-        try:
-            # Get or create the TagManager instance
-            tag_manager = TagManager.get_instance()
-            
-            # Clear the tags
-            tag_manager.tags = []
-            tag_manager.tags_med = []
-            tag_manager.save()
-
-            return JsonResponse({'status': 'success', 'message': 'All tags removed successfully.'})
-        except Exception as e:
-            print(e)
-            return JsonResponse({'status': 'error', 'message': str(e)})
-
-    return JsonResponse({'status': 'error', 'message': 'Invalid request method.'})
-
-#deletes individual tag
-@csrf_exempt
-def delete_tag(request):
-    if request.method == 'POST':
-        try:
-            tag_to_delete = request.POST.get('tag')
-            if not tag_to_delete:
-                return JsonResponse({'status': 'error', 'message': 'No tag specified.'})
-
-            # Get or create the TagManager instance
-            tag_manager = TagManager.get_instance()
-
-            # Check if the tag exists
-            if tag_to_delete in tag_manager.tags:
-                tag_manager.tags.remove(tag_to_delete)
-                tag_manager.save()
-                return JsonResponse({'status': 'success', 'message': f'Tag "{tag_to_delete}" deleted successfully.'})
-            else:
-                return JsonResponse({'status': 'error', 'message': 'Tag not found.'})
-        except Exception as e:
-            print(e)
-            return JsonResponse({'status': 'error', 'message': str(e)})
-
-    return JsonResponse({'status': 'error', 'message': 'Invalid request method.'})
-
-@csrf_exempt
-def add_annotator(request):
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            username = data.get('username')
-            password = data.get('password')
-
-            # Validate required fields
-            if not username or not password:
-                return JsonResponse({
-                    'status': 'error',
-                    'message': 'Username and password are required'
-                })
-
-            # Check if username already exists
-            if Annotators.objects.filter(username=username).exists():
-                return JsonResponse({
-                    'status': 'error',
-                    'message': 'Username already exists'
-                })
-
-            # Generate next ID
-            last_annotator = Annotators.objects.order_by('-ID').first()
-            next_id = 1 if not last_annotator else last_annotator.ID + 1
-
-            user = User.objects.create_user(username=username,email=username,password=password)
-            Annotators.objects.create(ID=next_id,username=username, password=password)
-
-            return JsonResponse({
-                'status': 'success',
-                'message': 'Annotator created successfully',
-                'data': {
-                    'id': next_id,
-                    'username': username
-                }
-            })
-
-        except Exception as e:
-            return JsonResponse({
-                'status': 'error',
-                'message': str(e)
-            })
-
-    return JsonResponse({
-        'status': 'error',
-        'message': 'Invalid request method'
+    tm = TagManager.get_instance()
+    return render(request, 'tags/adminhome.html', {
+        'tags': tm.tags,
+        'tags2': tm.tags_med,
+        'tags3': tm.tags_fin,
     })
 
-def add_validator(request):
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            username = data.get('username')
-            password = data.get('password')
-
-            # Validate required fields
-            if not username or not password:
-                return JsonResponse({
-                    'status': 'error',
-                    'message': 'Username and password are required'
-                })
-
-            # Check if username already exists in Validators table
-            if Validators.objects.filter(username=username).exists():
-                return JsonResponse({
-                    'status': 'error',
-                    'message': 'Username already exists in validators'
-                })
-
-            # Check if username already exists in Django User table
-            if User.objects.filter(username=username).exists():
-                return JsonResponse({
-                    'status': 'error',
-                    'message': 'Username already exists'
-                })
-
-            # Generate next ID
-            last_validator = Validators.objects.order_by('-ID').first()
-            next_id = 1 if not last_validator else last_validator.ID + 1
-
-            # Create Django user
-            user = User.objects.create_user(username=username, password=password)
-            
-            # Create validator
-            Validators.objects.create(
-                ID=next_id,
-                username=username, 
-                password=password,
-            )
-
-            return JsonResponse({
-                'status': 'success',
-                'message': 'Validator created successfully',
-                'data': {
-                    'id': next_id,
-                    'username': username
-                }
-            })
-
-        except Exception as e:
-            return JsonResponse({
-                'status': 'error',
-                'message': str(e)
-            })
-
-    return JsonResponse({
-        'status': 'error',
-        'message': 'Invalid request method'
-    })
-    
-@csrf_exempt
-def remove_annotator(request):
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            username = data.get('username')
-
-            if not username:
-                return JsonResponse({'status': 'error', 'message': 'Username is required.'})
-
-            # First, delete from the Annotators table
-            annotator = Annotators.objects.filter(username=username).first()
-            if annotator:
-                annotator.delete()
-            else:
-                return JsonResponse({'status': 'error', 'message': 'Annotator not found in Annotators table.'})
-
-            # Then, delete from the User model
-            user = User.objects.filter(username=username).first()
-            if user:
-                user.delete()
-            else:
-                return JsonResponse({'status': 'error', 'message': 'User not found in auth system.'})
-
-            return JsonResponse({'status': 'success', 'message': f'Annotator "{username}" removed successfully.'})
-        
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)})
-
-    return JsonResponse({'status': 'error', 'message': 'Invalid request method.'})
-
-@csrf_exempt
-def remove_validator(request):
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            username = data.get('username')
-
-            if not username:
-                return JsonResponse({'status': 'error', 'message': 'Username is required.'})
-
-            # First, delete from the Validators table
-            validator = Validators.objects.filter(username=username).first()
-            if validator:
-                validator.delete()
-            else:
-                return JsonResponse({'status': 'error', 'message': 'Validator not found in Validators table.'})
-
-            user = User.objects.filter(username=username).first()
-            if user:
-                user.delete()
-            else:
-                return JsonResponse({'status': 'error', 'message': 'User not found in auth system.'})
-
-            return JsonResponse({'status': 'success', 'message': f'Validator "{username}" removed successfully.'})
-        
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)})
-
-    return JsonResponse({'status': 'error', 'message': 'Invalid request method.'})
-
-
-
-@csrf_exempt
-def submit_file(request):
-    if request.method == 'POST':
-        print("hit")
-        # Parse the filename from the POST request
-        # body = json.loads(request.body)
-        # filename = body.get('filename')
-        
-        data = json.loads(request.body)
-
-        filename = data.get("filename", "default.xlsx")
-        annotations = data.get("data", [])
-        auto_ann = data.get("autotaglist",[])
-        # try:
-        #     response = requests.post(url_learn, json={'ann': annotations, 'autotaglist': auto_ann})
-        #     if response.status_code == 200:
-        #         print("success")
-        #     else:
-        #         print("fail")
-        # except Exception as e:
-        #     print("fail")
-        ct = sum(1 for sentence in annotations for tag in sentence['annotations'].values() if tag != 'O')
-        print("count non zero :",ct)
-        username = request.user.username
-        print("curr user",username)
-        annotator = get_object_or_404(Annotators, username=username)
-        print(annotator)
-        category = data.get("domain", None)
-        print("ann:",annotations,"\nautotaglist:",auto_ann,"\ndone")
-        if(data.get("remainingData",{})):
-            remaining_data = data.get("remainingData",{})
-            print(remaining_data)
-            sentence_list= []
-            for sentence_number, sentence_data in remaining_data.items():
-                words = [word_data["word"] for word_data in sentence_data["annotations"].values()]
-                sentence_list.append(" ".join(words))
-            remaining_text = ".\n".join(sentence_list)
-            if category =="Gen":
-                annotator.general_tagged_count += ct
-                print("annotation count:",annotator.general_tagged_count)
-                results_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'text_files')
-                os.makedirs(results_dir, exist_ok=True)
-            elif category=="Med":
-                annotator.medical_tagged_count += ct
-                results_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'text_files_med')
-                os.makedirs(results_dir, exist_ok=True)
-            else:
-                annotator.financial_tagged_count += ct
-                results_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'text_files_fin')
-                os.makedirs(results_dir, exist_ok=True)
-            remaining_file_path = os.path.join(results_dir, f"{filename}_remaining.txt")
-
-            with open(remaining_file_path, "w", encoding="utf-8") as file:
-                file.write(remaining_text)
-        if category =="Gen":
-            annotator.general_tagged_count += ct
-            results_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'results')
-            os.makedirs(results_dir, exist_ok=True)
-            file_path = os.path.join(results_dir, "annotations_gen.xlsx")
-        elif category=="Med":
-            annotator.medical_tagged_count += ct
-            results_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'results')
-            os.makedirs(results_dir, exist_ok=True)
-            file_path = os.path.join(results_dir, "annotations_med.xlsx")
-        else:
-            annotator.financial_tagged_count += ct
-            results_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'results')
-            os.makedirs(results_dir, exist_ok=True)
-            file_path = os.path.join(results_dir, "annotations_fin.xlsx")
-        annotator.save()
-        
-
-        # Convert annotations to DataFrame
-        records = []
-        for sentence in annotations:
-            print(sentence)
-            sentence_number = sentence.get("sentence_number", "")
-            for word_data,tags in sentence.get("annotations", {}).items():
-                print(word_data)
-                records.append({
-                    "Sentence Number": sentence_number,
-                    "Word": word_data[0:],
-                    "Tag": tags[0:]
-                })
-
-        df = pd.DataFrame(records)
-
-        # Append or create the file
-        print("the file path",file_path)
-        if os.path.exists(file_path):
-            print("true it exits")
-            existing_df = pd.read_excel(file_path)
-            df = pd.concat([existing_df, df], ignore_index=True)
-            print("concat done successfully")
-
-        df.to_excel(file_path, index=False)
-
-        if not filename:
-            return JsonResponse({"status": "error", "message": "Filename is required."})
-
-        # Path to the picked files JSON
-        if category == "Gen":
-            picked_files_path = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files.json')
-        elif category =="Med":
-            picked_files_path = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files_med.json')
-
-        # Ensure the JSON file exists
-        if not os.path.exists(picked_files_path):
-            with open(picked_files_path, 'w') as f:
-                json.dump({}, f)
-
-        # Load the picked files list
-        with open(picked_files_path, 'r') as f:
-            picked_files = json.load(f)
-
-        # Add the filename if not already present
-        if filename not in picked_files:
-            # picked_files.append(filename)
-            picked_files[filename] = {
-                "picked_at": datetime.now(timezone.utc).isoformat(),
-                "permanent":True
-            }
-            
-        else:
-            picked_files[filename] = {
-                "picked_at": datetime.now(timezone.utc).isoformat(),
-                "permanent":True
-            }
-        with open(picked_files_path, 'w') as f:
-                json.dump(picked_files, f)
-        return JsonResponse({"status": "success", "message": f"File '{filename}' has been submitted."})
-
-    return JsonResponse({"status": "error", "message": "Invalid request method."})
-
-
-PICKED_FILE_PATH = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files.json')
-PICKED_FILE_PATH_MED = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files_med.json')
-
-@csrf_exempt
-def heartbeat(request):
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            current_file = data.get("current_file")
-            category = data.get("category")
-            print("heartbeat:",current_file,category)
-            if not current_file or not category:
-                return JsonResponse({"error": "Missing file name or category"}, status=400)
-            if category == "Gen":
-                if not os.path.exists(PICKED_FILE_PATH):
-                    return JsonResponse({"error": "Picked file list not found"}, status=500)
-
-                with open(PICKED_FILE_PATH, "r+") as f:
-                    picked_files = json.load(f)
-
-                    if current_file in picked_files:
-                        picked_files[current_file]["picked_at"] = datetime.now(timezone.utc).isoformat()
-
-                        f.seek(0)
-                        f.truncate()
-                        json.dump(picked_files, f, indent=2)
-
-                return JsonResponse({"status": "alive"})
-            elif category == "Med":
-                if not os.path.exists(PICKED_FILE_PATH):
-                    return JsonResponse({"error": "Picked file list not found"}, status=500)
-
-                with open(PICKED_FILE_PATH, "r+") as f:
-                    picked_data = json.load(f)
-                    picked_files = picked_data.get("picked_files", {})
-
-                    if current_file in picked_files:
-                        picked_files[current_file]["picked_at"] = datetime.now(timezone.utc).isoformat()
-
-                        f.seek(0)
-                        f.truncate()
-                        json.dump(picked_files, f, indent=2)
-
-                return JsonResponse({"status": "alive"})
-            else:
-                return JsonResponse({"error": "category not found"}, status=400)
-        except Exception as e:
-            return JsonResponse({"error": str(e)}, status=400)
-
-
-def get_paragraph(request):
-    selected_domain = request.GET.get("selectedDomain", "default")  # Get from query params
-    print("Selected Domain:", selected_domain)  # Debugging
-    # Define the path to the text files directory
-    url1= ""
-    if selected_domain=="Gen":
-        text_files_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'text_files')
-        picked_files_path = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files.json')
-        url1 = url
-    elif selected_domain == "Med":
-        text_files_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'text_files_med')
-        picked_files_path = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files_med.json')
-        url1 = url_med
-    else:
-        text_files_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'text_files_fin')
-        picked_files_path = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files_fin.json')
-        url1 = url_fin
-    print(text_files_dir,picked_files_path)
-    
-    # Define the path for the JSON file to track picked files
-    
-
-    # If the JSON file doesn't exist, create it with an empty list
-    if not os.path.exists(picked_files_path):
-        with open(picked_files_path, 'w') as f:
-            json.dump({}, f)
-
-    # Load the list of picked files
-    with open(picked_files_path, 'r') as f:
-        picked_data = json.load(f)
-        picked_files = set(picked_data.keys())
-    print("here are the keys:",picked_files)
-
-    # List all text files in the directory
-    all_text_files = [f for f in os.listdir(text_files_dir) if f.endswith('.txt')]
-
-    # Find the remaining files that have not been picked yet
-    remaining_files = [f for f in all_text_files if f not in picked_files]
-
-    # Handle case when there are no remaining files
-    if not remaining_files:
-        return JsonResponse({"status": "error", "message": "All text files have been picked."})
-
-    # Pick the next file (no sorting, just the first unpicked file in the list)
-    next_file = remaining_files[0]
-    file_path = os.path.join(text_files_dir, next_file)
-
-    # Read the content of the picked file
-    with open(file_path, 'r') as file:
-        content = file.read()
-    print(content)
-    payload = {"paragraph": content}
-
-    # Add the filename if not already present
-    if next_file not in picked_data:
-        # picked_files.append(filename)
-        picked_data[next_file] = {
-            "picked_at": datetime.now(timezone.utc).isoformat(),
-            "permanent":False
-        }
-    with open(picked_files_path, 'w') as f:
-        json.dump(picked_data, f)
-    # Send the POST request
-    response = requests.post(url1, json=payload)
-    
-    # Print the response
-    if response.status_code == 200:
-        print(response.json())  # This will contain the allTagData output
-    else:
-        print("Error:", response.status_code, response.text)
-    print("here")
-    return JsonResponse({"status": "success", "paragraph": content, "filename": next_file,"taglist":response.json()})
-
-@csrf_exempt
-def auto_tag(request):
-     if request.method == 'POST':
-        print("hit auto tag")
-        
-        data = json.loads(request.body)
-        txttotag = data.get("texttotag", "")
-        domain = data.get("selectedDomain", "Gen")
-        print(txttotag)
-        url1=""
-        payload = {"paragraph": txttotag}
-        if(domain == "Gen"):
-            url1 = url
-        elif (domain == "Med"):
-            url1 = url_med
-        else:
-            url1 = url_fin
-        # Send the POST request
-        response = requests.post(url1, json=payload)
-        if response.status_code == 200:
-            print(response.json())  # This will contain the allTagData output
-        else:
-            print("Error:", response.status_code, response.text)
-        return JsonResponse({"status": "success", "paragraph": txttotag,"taglist":response.json()})
-
-def skip_file(request):
-    # Ensure session variable exists
-    if 'skipped_files' not in request.session:
-        request.session['skipped_files'] = []
-    selected_domain = request.GET.get('selectedDomain', None)
-    # Path to text files and picked files JSON
-    url1= ""
-    if selected_domain=="Gen":
-        text_files_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'text_files')
-        picked_files_path = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files.json')
-        url1=url
-    elif selected_domain=="Med":
-        text_files_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'text_files_med')
-        picked_files_path = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files_med.json')
-        url1=url_med
-    else:
-        text_files_dir = os.path.join(settings.BASE_DIR, 'tagproject', 'text_files_fin')
-        picked_files_path = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files_fin.json')
-        url1=url_fin
-
-    # Ensure the picked files JSON exists
-    if not os.path.exists(picked_files_path):
-        with open(picked_files_path, 'w') as f:
-            json.dump({}, f)
-
-    # Load the picked files list
-    with open(picked_files_path, 'r') as f:
-        picked_data = json.load(f)
-        picked_files = picked_data.keys()
-
-    # Parse the current filename from the frontend
-    current_file = request.GET.get('currentFileName', None)
-    if current_file in picked_data:
-        del picked_data[current_file]
-
-    if current_file and current_file not in request.session['skipped_files']:
-        request.session['skipped_files'].append(current_file)
-        request.session.modified = True
-
-    # List all text files in the directory
-    all_text_files = [f for f in os.listdir(text_files_dir) if f.endswith('.txt')]
-
-    # Find files not yet picked or skipped
-    remaining_files = [f for f in all_text_files if f not in picked_files and f not in request.session['skipped_files']]
-
-    # Handle case when no files are left
-    if not remaining_files:
-        request.session['skipped_files'] = []  # Clear session variable
-        request.session.modified = True
-        return JsonResponse({"status": "error", "message": "Last file reached."})
-
-
-    # Pick the next file
-    next_file = remaining_files[0]
-    file_path = os.path.join(text_files_dir, next_file)
-    # Add the filename if not already present
-    if next_file not in picked_data:
-        # picked_files.append(filename)
-        picked_data[next_file] = {
-            "picked_at": datetime.now(timezone.utc).isoformat(),
-            "permanent":False
-        }
-    with open(picked_files_path, 'w') as f:
-        json.dump(picked_data, f)
-    # Read the content of the next file
-    with open(file_path, 'r') as file:
-        content = file.read()
-
-    payload = {"paragraph": content}
-
-    # Send the POST request
-    response = requests.post(url1, json=payload)
-    
-    # Print the response
-    if response.status_code == 200:
-        print(response.json())  # This will contain the allTagData output
-    else:
-        print("Error:", response.status_code, response.text)
-    print("here")
-    return JsonResponse({"status": "success", "paragraph": content, "filename": next_file,"taglist":response.json()})
-
-def reset_picked_files(request):
-    picked_files_path = os.path.join(settings.BASE_DIR, 'tagproject', 'picked_files.json')
-
-    try:
-        print(f"Attempting to reset the file at {picked_files_path}")  # Debugging line
-        with open(picked_files_path, 'w') as f:
-            json.dump({}, f)
-
-        return JsonResponse({"status": "success", "message": "Picked files list has been reset."})
-    
-    except Exception as e:
-        print(f"Error resetting picked files: {str(e)}")  # Debugging line
-        return JsonResponse({"status": "error", "message": str(e)})
-
-
-def login_page(request):
-    if request.method == "POST":
-        username = request.POST.get("username")
-        password = request.POST.get("password")
-        task_type = request.POST.get('task_type')
-
-        if not task_type:
-            user = authenticate(request, username=username, password=password)
-            if user and (user.is_staff or user.is_superuser):
-                login(request, user)
-                return redirect("/adminhome")
-            else:
-                return render(request, "registration/login.html", {
-                    "error": "Please select a task type to continue."
-                })
-
-        # For annotation tasks - check Annotators table
-        if task_type == 'annotation':
-            try:
-                annotator = Annotators.objects.get(username=username, password=password)
-                
-                user = authenticate(request, username=username, password=password)
-
-                if user is not None and annotator:
-                    login(request, user)
-                    request.session['task_type'] = task_type
-                    request.session['annotator_id'] = annotator.ID
-                    return redirect('/domain')
-                else:
-                    return render(request, "registration/login.html", {
-                        "error": "Invalid credentials for annotation."
-                    })
-            except Annotators.DoesNotExist:
-                return render(request, "registration/login.html", {
-                    "error": "You are not authorized for annotation tasks."
-                })
-                
-        elif task_type == 'validation':
-            try:
-                validator = Validators.objects.get(username=username, password=password)
-                
-                user = authenticate(request, username=username, password=password)
-                
-                if user is not None and validator:
-                    login(request, user)
-                    request.session['task_type'] = task_type
-                    request.session['validator_id'] = validator.ID  
-                    return redirect('/validation')
-                else:
-                    return render(request, "registration/login.html", {
-                        "error": "Invalid credentials for validation."
-                    })
-            except Validators.DoesNotExist:
-                return render(request, "registration/login.html", {
-                    "error": "You are not authorized for validation tasks."
-                })
-
-    return render(request, "registration/login.html")
-
-def logout_view(request):
-    logout(request)
-    return redirect("/")  
-
-
- # Ensure directory exists
-
-@csrf_exempt
-def upload_file(request):
-    if request.method == 'POST':
-        print("checking",request.FILES.get('file'))
-        uploaded_file = request.FILES['file']
-        if not uploaded_file.name.endswith('.txt'):
-            return JsonResponse({})
-        category = request.POST.get('category', 'text_files')
-
-        print("This is the category from frontend:", category)
-
-        upload_dir = os.path.join(settings.BASE_DIR, 'tagproject', category)
-        os.makedirs(upload_dir, exist_ok=True)
-
-        file_path = os.path.join(upload_dir, uploaded_file.name)
-
-        with default_storage.open(file_path, 'wb+') as destination:
-            for chunk in uploaded_file.chunks():
-                destination.write(chunk)
-
-        return JsonResponse({'status': 'success', 'message': 'File uploaded successfully!'})
-
-    # If we get here, it means file was not received
-    return JsonResponse({'status': 'error', 'message': 'No file provided!'}, status=400)
-
-RESULTS_DIR = os.path.join(settings.BASE_DIR,'output')
-UPLOAD_DIR = os.path.join(settings.BASE_DIR, 'tagproject','text_files')
-def list_result_files(request):
-    if request.method == 'GET':
-        try:
-            files = [f for f in os.listdir(RESULTS_DIR) if f.endswith('.xlsx')]
-            print(files)
-            return JsonResponse({'files': files})
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)})
-        
-TEXT_FILES_DIR = os.path.join(settings.BASE_DIR, 'tagproject','text_files')
-TEXT_FILES_FIN_DIR = os.path.join(settings.BASE_DIR, 'tagproject','text_files_fin')
-TEXT_FILES_MED_DIR = os.path.join(settings.BASE_DIR, 'tagproject','text_files_med')
-
-def list_uploaded_files(request):
-    if request.method == 'GET':
-        try:
-            text_files = [f for f in os.listdir(TEXT_FILES_DIR) if f.endswith('.txt')]
-            text_files_fin = [f for f in os.listdir(TEXT_FILES_FIN_DIR) if f.endswith('.txt')]
-            text_files_med = [f for f in os.listdir(TEXT_FILES_MED_DIR) if f.endswith('.txt')]
-
-            print("Text files:", text_files)
-            print("Text files FIN:", text_files_fin)
-            print("Text files MED:", text_files_med)
-
-            return JsonResponse({
-                'text_files': text_files,
-                'text_files_fin': text_files_fin,
-                'text_files_med': text_files_med
-            })
-
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)})
-
-def download_result_file(request):
-    filename = request.GET.get('filename')
-    if not filename:
-        return HttpResponseBadRequest('Missing filename')
-
-    file_path = os.path.join(RESULTS_DIR, filename)
-    if os.path.exists(file_path):
-        return FileResponse(open(file_path, 'rb'), as_attachment=True)
-    else:
-        return JsonResponse({'status': 'error', 'message': 'File not found'})
-
-@csrf_exempt
-def delete_result_file(request):
-    if request.method == 'POST':
-        data = json.loads(request.body)
-        filename = data.get('filename')
-        if not filename:
-            return JsonResponse({'status': 'error', 'message': 'Filename is required'})
-
-        file_path = os.path.join(RESULTS_DIR, filename)
-        if os.path.exists(file_path):
-            os.remove(file_path)
-            return JsonResponse({'status': 'success', 'message': 'File deleted successfully'})
-        else:
-            return JsonResponse({'status': 'error', 'message': 'File not found'})
-
-    return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
-
-@csrf_exempt
-def delete_upload_file(request):
-    if request.method == 'POST':
-        data = json.loads(request.body)
-        filename = data.get('filename')
-        folder_path = data.get('folder')
-        print(folder_path)
-        if not filename:
-            return JsonResponse({'status': 'error', 'message': 'Filename is required'})
-        UPLOAD_DIR = os.path.join(settings.BASE_DIR, 'tagproject',folder_path)
-        file_path = os.path.join(UPLOAD_DIR, filename)
-        if os.path.exists(file_path):
-            os.remove(file_path)
-            return JsonResponse({'status': 'success', 'message': 'File deleted successfully'})
-        else:
-            return JsonResponse({'status': 'error', 'message': 'File not found'})
-
-    return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
-
-
-def users(request):
-    annotators = Annotators.objects.all()
-    validators = Validators.objects.all()
-    all_users = []
-    
-    for annotator in annotators:
-        all_users.append({
-            'username': annotator.username,
-            'email': getattr(annotator, 'email', 'N/A'),
-            'role': 'Annotator',
-        })
-    
-    for validator in validators:
-        all_users.append({
-            'username': validator.username,
-            'email': '',
-            'role': 'Validator',
-        })
-    
-    return render(request, 'tags/users.html', {'users': all_users})
-
-
-def tags(request):
-    tag_manager = TagManager.get_instance()
-    return render(request, 'tags/tagpage.html', {
-        'tags': tag_manager.tags,
-        'tags_med': tag_manager.tags_med,
-        'tags_fin': tag_manager.tags_fin
-    })
 
 @login_required(login_url='')
 def selection(request):
     return render(request, 'tags/selection.html')
 
-# Add a new view for the validation page
-
-
-# Update your views.py with these new view functions
 
 @login_required(login_url='')
 def validation(request):
-    # This is the first validation page where users choose validation mode
-    tag_manager = TagManager.get_instance()
     return render(request, 'tags/validation_domain.html')
+
 
 @login_required(login_url='')
 def validation_domain(request):
-    """Render the validation domain selection page"""
-    tag_manager = TagManager.get_instance()
     return render(request, 'tags/validation_domain.html')
+
 
 @login_required(login_url='')
 def validation_home(request):
-    """
-    Render the validation home page with tags based on selected domain.
-    This page will automatically load data from domain-specific Excel files.
-    """
-    # Get the domain parameter from the query string
     domain = request.GET.get('domain', 'Gen')
-    tag_manager = TagManager.get_instance()
-    
-    # Select tags based on domain
-    if domain == 'Gen':
-        tags = tag_manager.tags
-        tags2 = tag_manager.tags_med  # For UI consistency with home page
-    elif domain == 'Med':
-        tags = tag_manager.tags_med
-        tags2 = tag_manager.tags_med
-    else:  # Financial domain
-        tags = tag_manager.tags_fin if hasattr(tag_manager, 'tags_fin') else []
-        tags2 = tag_manager.tags_med  # For UI consistency
-    
+    tm = TagManager.get_instance()
+
+    tags_map = {
+        'Gen': tm.tags,
+        'Med': tm.tags_med,
+        'Fin': getattr(tm, 'tags_fin', []),
+    }
     return render(request, 'tags/validation_home.html', {
-        'tags': tags,
-        'tags2': tags2,
-        'domain': domain
+        'tags':   tags_map.get(domain, tm.tags),
+        'tags2':  tm.tags_med,
+        'domain': domain,
     })
+
+
+def users(request):
+    all_users = []
+    for a in Annotators.objects.all():
+        all_users.append({'username': a.username, 'email': getattr(a, 'email', 'N/A'), 'role': 'Annotator'})
+    for v in Validators.objects.all():
+        all_users.append({'username': v.username, 'email': '', 'role': 'Validator'})
+    return render(request, 'tags/users.html', {'users': all_users})
+
+
+def tags(request):
+    tm = TagManager.get_instance()
+    return render(request, 'tags/tagpage.html', {
+        'tags':     tm.tags,
+        'tags_med': tm.tags_med,
+        'tags_fin': tm.tags_fin,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+
+def login_page(request):
+    if request.method == 'POST':
+        username  = request.POST.get('username')
+        password  = request.POST.get('password')
+        task_type = request.POST.get('task_type')
+
+        # Admin shortcut (no task_type required)
+        if not task_type:
+            user = authenticate(request, username=username, password=password)
+            if user and (user.is_staff or user.is_superuser):
+                login(request, user)
+                return redirect('/adminhome')
+            return render(request, 'registration/login.html', {
+                'error': 'Please select a task type to continue.'
+            })
+
+        if task_type == 'annotation':
+            try:
+                annotator = Annotators.objects.get(username=username, password=password)
+                user = authenticate(request, username=username, password=password)
+                if user:
+                    login(request, user)
+                    request.session['task_type'] = task_type
+                    request.session['annotator_id'] = annotator.ID
+                    return redirect('/domain')
+            except Annotators.DoesNotExist:
+                pass
+            return render(request, 'registration/login.html', {
+                'error': 'Invalid credentials or not authorized for annotation.'
+            })
+
+        if task_type == 'validation':
+            try:
+                validator = Validators.objects.get(username=username, password=password)
+                user = authenticate(request, username=username, password=password)
+                if user:
+                    login(request, user)
+                    request.session['task_type'] = task_type
+                    request.session['validator_id'] = validator.ID
+                    return redirect('/validation')
+            except Validators.DoesNotExist:
+                pass
+            return render(request, 'registration/login.html', {
+                'error': 'Invalid credentials or not authorized for validation.'
+            })
+
+    return render(request, 'registration/login.html')
+
+
+def logout_view(request):
+    logout(request)
+    return redirect('/')
+
+
+# ---------------------------------------------------------------------------
+# Tag management
+# ---------------------------------------------------------------------------
+
+@csrf_exempt
+def add_tag(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+
+    data     = json.loads(request.body.decode('utf-8'))
+    new_tag  = data.get('tag', '').strip()
+    category = data.get('category', 'Gen')
+    tm       = TagManager.get_instance()
+
+    category_map = {
+        'Gen': ('tags',     tm.tags),
+        'Med': ('tags_med', tm.tags_med),
+        'Fin': ('tags_fin', tm.tags_fin),
+    }
+
+    if category not in category_map:
+        return JsonResponse({'status': 'error', 'message': 'Unknown category'})
+
+    attr, tag_list = category_map[category]
+    if not new_tag or new_tag in tag_list:
+        return JsonResponse({'status': 'error', 'message': 'Tag empty or already exists'})
+
+    tag_list.append(new_tag)
+    tm.save()
+    return JsonResponse({'status': 'success', 'tags': tag_list})
+
+
+@csrf_exempt
+def clear_tags(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+    try:
+        tm = TagManager.get_instance()
+        tm.tags     = []
+        tm.tags_med = []
+        tm.save()
+        return JsonResponse({'status': 'success'})
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)})
+
+
+@csrf_exempt
+def delete_tag(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+    try:
+        tag_to_delete = request.POST.get('tag', '').strip()
+        if not tag_to_delete:
+            return JsonResponse({'status': 'error', 'message': 'No tag specified.'})
+        tm = TagManager.get_instance()
+        if tag_to_delete in tm.tags:
+            tm.tags.remove(tag_to_delete)
+            tm.save()
+            return JsonResponse({'status': 'success'})
+        return JsonResponse({'status': 'error', 'message': 'Tag not found.'})
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)})
+
+
+# ---------------------------------------------------------------------------
+# Annotator / Validator management
+# ---------------------------------------------------------------------------
+
+@csrf_exempt
+def add_annotator(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+    try:
+        data     = json.loads(request.body)
+        username = data.get('username', '').strip()
+        password = data.get('password', '')
+
+        if not username or not password:
+            return JsonResponse({'status': 'error', 'message': 'Username and password are required'})
+        if Annotators.objects.filter(username=username).exists():
+            return JsonResponse({'status': 'error', 'message': 'Username already exists'})
+
+        next_id = (Annotators.objects.order_by('-ID').first().ID + 1) if Annotators.objects.exists() else 1
+        User.objects.create_user(username=username, email=username, password=password)
+        Annotators.objects.create(ID=next_id, username=username, password=password)
+
+        return JsonResponse({'status': 'success', 'data': {'id': next_id, 'username': username}})
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)})
+
+
+@csrf_exempt
+def add_validator(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+    try:
+        data     = json.loads(request.body)
+        username = data.get('username', '').strip()
+        password = data.get('password', '')
+
+        if not username or not password:
+            return JsonResponse({'status': 'error', 'message': 'Username and password are required'})
+        if Validators.objects.filter(username=username).exists() or User.objects.filter(username=username).exists():
+            return JsonResponse({'status': 'error', 'message': 'Username already exists'})
+
+        next_id = (Validators.objects.order_by('-ID').first().ID + 1) if Validators.objects.exists() else 1
+        User.objects.create_user(username=username, password=password)
+        Validators.objects.create(ID=next_id, username=username, password=password)
+
+        return JsonResponse({'status': 'success', 'data': {'id': next_id, 'username': username}})
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)})
+
+
+@csrf_exempt
+def remove_annotator(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+    try:
+        username = json.loads(request.body).get('username', '').strip()
+        if not username:
+            return JsonResponse({'status': 'error', 'message': 'Username required'})
+
+        annotator = Annotators.objects.filter(username=username).first()
+        if not annotator:
+            return JsonResponse({'status': 'error', 'message': 'Annotator not found'})
+        annotator.delete()
+
+        user = User.objects.filter(username=username).first()
+        if user:
+            user.delete()
+
+        return JsonResponse({'status': 'success'})
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)})
+
+
+@csrf_exempt
+def remove_validator(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+    try:
+        username = json.loads(request.body).get('username', '').strip()
+        if not username:
+            return JsonResponse({'status': 'error', 'message': 'Username required'})
+
+        validator = Validators.objects.filter(username=username).first()
+        if not validator:
+            return JsonResponse({'status': 'error', 'message': 'Validator not found'})
+        validator.delete()
+
+        user = User.objects.filter(username=username).first()
+        if user:
+            user.delete()
+
+        return JsonResponse({'status': 'success'})
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)})
+
+
+# ---------------------------------------------------------------------------
+# File upload
+# ---------------------------------------------------------------------------
+
+@csrf_exempt
+def upload_file(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'}, status=400)
+
+    uploaded_file = request.FILES.get('file')
+    if not uploaded_file:
+        return JsonResponse({'status': 'error', 'message': 'No file provided'}, status=400)
+    if not uploaded_file.name.endswith('.txt'):
+        return JsonResponse({'status': 'error', 'message': 'Only .txt files are accepted'}, status=400)
+
+    category   = request.POST.get('category', 'text_files')
+    upload_dir = os.path.join(settings.BASE_DIR, 'tagproject', category)
+    os.makedirs(upload_dir, exist_ok=True)
+
+    file_path = os.path.join(upload_dir, uploaded_file.name)
+    with default_storage.open(file_path, 'wb+') as dest:
+        for chunk in uploaded_file.chunks():
+            dest.write(chunk)
+
+    return JsonResponse({'status': 'success', 'message': 'File uploaded successfully'})
+
+
+# ---------------------------------------------------------------------------
+# Annotation: get paragraph
+# ---------------------------------------------------------------------------
+
+def get_paragraph(request):
+    domain = request.GET.get('selectedDomain', 'Gen')
+    cfg    = _get_domain_cfg(domain)
+
+    text_dir     = cfg['text_dir']
+    picked_path  = cfg['picked_json']
+    ner_url      = cfg['url']
+
+    if not os.path.isdir(text_dir):
+        return JsonResponse({'status': 'error', 'message': f'Text directory not found: {text_dir}'})
+
+    picked_data = _load_picked(picked_path)
+
+    next_file, content = _next_available_file(text_dir, picked_data)
+    if next_file is None:
+        return JsonResponse({'status': 'error', 'message': 'No text files available. All have been annotated.'})
+
+    # Mark as temporarily picked so two users don't get the same file simultaneously
+    _mark_picked_temp(picked_data, next_file)
+    _save_picked(picked_path, picked_data)
+
+    taglist = _call_ner(ner_url, content)
+
+    return JsonResponse({
+        'status':    'success',
+        'paragraph': content,
+        'filename':  next_file,
+        'taglist':   taglist,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Annotation: skip file
+# ---------------------------------------------------------------------------
+
+def skip_file(request):
+    domain       = request.GET.get('selectedDomain', 'Gen')
+    current_file = request.GET.get('currentFileName', '')
+    cfg          = _get_domain_cfg(domain)
+
+    text_dir    = cfg['text_dir']
+    picked_path = cfg['picked_json']
+    ner_url     = cfg['url']
+
+    # Session-based skip list
+    if 'skipped_files' not in request.session:
+        request.session['skipped_files'] = []
+
+    picked_data = _load_picked(picked_path)
+
+    # Remove the current file from picked so it can be re-assigned later
+    if current_file and current_file in picked_data and not picked_data[current_file].get('permanent'):
+        del picked_data[current_file]
+
+    # Add to session skip list
+    if current_file and current_file not in request.session['skipped_files']:
+        request.session['skipped_files'].append(current_file)
+        request.session.modified = True
+
+    skipped = set(request.session['skipped_files'])
+    next_file, content = _next_available_file(text_dir, picked_data, skipped=skipped)
+
+    if next_file is None:
+        # All files either submitted or skipped — reset skip list and try again
+        request.session['skipped_files'] = []
+        request.session.modified = True
+        next_file, content = _next_available_file(text_dir, picked_data)
+        if next_file is None:
+            return JsonResponse({'status': 'error', 'message': 'No more files available.'})
+
+    _mark_picked_temp(picked_data, next_file)
+    _save_picked(picked_path, picked_data)
+
+    taglist = _call_ner(ner_url, content)
+
+    return JsonResponse({
+        'status':    'success',
+        'paragraph': content,
+        'filename':  next_file,
+        'taglist':   taglist,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Annotation: submit
+# ---------------------------------------------------------------------------
+
+@csrf_exempt
+def submit_file(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+
+    data        = json.loads(request.body)
+    filename    = data.get('filename', 'default.xlsx')
+    annotations = data.get('data', [])
+    auto_ann    = data.get('autotaglist', [])
+    domain      = data.get('domain', 'Gen')
+    cfg         = _get_domain_cfg(domain)
+
+    # Count non-O tags
+    ct = sum(1 for s in annotations for tag in s.get('annotations', {}).values() if tag != 'O')
+
+    # Update annotator counters
+    username  = request.user.username
+    annotator = get_object_or_404(Annotators, username=username)
+    count_field = {'Gen': 'general_tagged_count', 'Med': 'medical_tagged_count', 'Fin': 'financial_tagged_count'}.get(domain, 'general_tagged_count')
+
+    # Save remaining (unsubmitted) sentences as a text file for re-annotation
+    remaining_data = data.get('remainingData', {})
+    if remaining_data:
+        sentence_list = []
+        for sentence_data in remaining_data.values():
+            words = [wd['word'] for wd in sentence_data['annotations'].values()]
+            sentence_list.append(' '.join(words))
+        remaining_text = '.\n'.join(sentence_list)
+
+        remaining_dir = cfg['text_dir']
+        os.makedirs(remaining_dir, exist_ok=True)
+        remaining_path = os.path.join(remaining_dir, f"{filename}_remaining.txt")
+        with open(remaining_path, 'w', encoding='utf-8') as fh:
+            fh.write(remaining_text)
+
+        setattr(annotator, count_field, getattr(annotator, count_field) + ct)
+
+    # Append annotations to the domain Excel file
+    results_file = cfg['results_file']
+    os.makedirs(os.path.dirname(results_file), exist_ok=True)
+
+    records = []
+    for sentence in annotations:
+        snum = sentence.get('sentence_number', '')
+        for word_key, tag in sentence.get('annotations', {}).items():
+            records.append({
+                'Sentence Number': snum,
+                'Word': str(word_key),
+                'Tag': str(tag),
+            })
+
+    df_new = pd.DataFrame(records)
+    if os.path.exists(results_file):
+        df_existing = pd.read_excel(results_file)
+        df_new = pd.concat([df_existing, df_new], ignore_index=True)
+    df_new.to_excel(results_file, index=False)
+
+    # Update tagged count (submission counts regardless of remaining)
+    setattr(annotator, count_field, getattr(annotator, count_field) + ct)
+    annotator.save()
+
+    # Mark file as permanently submitted in picked_files JSON
+    picked_path = cfg['picked_json']
+    picked_data = _load_picked(picked_path)
+    picked_data[filename] = {
+        'picked_at': datetime.now(timezone.utc).isoformat(),
+        'permanent': True,
+    }
+    _save_picked(picked_path, picked_data)
+
+    return JsonResponse({'status': 'success', 'message': f"'{filename}' submitted."})
+
+
+# ---------------------------------------------------------------------------
+# Auto-tag
+# ---------------------------------------------------------------------------
+
+@csrf_exempt
+def auto_tag(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+
+    data   = json.loads(request.body)
+    text   = data.get('texttotag', '')
+    domain = data.get('selectedDomain', 'Gen')
+    taglist = _call_ner(_get_domain_cfg(domain)['url'], text)
+    return JsonResponse({'status': 'success', 'paragraph': text, 'taglist': taglist})
+
+
+# ---------------------------------------------------------------------------
+# Heartbeat
+# ---------------------------------------------------------------------------
+
+@csrf_exempt
+def heartbeat(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error'}, status=400)
+    try:
+        data         = json.loads(request.body)
+        current_file = data.get('current_file', '')
+        domain       = data.get('category', 'Gen')
+
+        if not current_file:
+            return JsonResponse({'error': 'Missing file name'}, status=400)
+
+        picked_path = _get_domain_cfg(domain)['picked_json']
+        picked_data = _load_picked(picked_path)
+
+        if current_file in picked_data:
+            picked_data[current_file]['picked_at'] = datetime.now(timezone.utc).isoformat()
+            _save_picked(picked_path, picked_data)
+
+        return JsonResponse({'status': 'alive'})
+    except Exception as e:
+        return JsonResponse({'error': str(e)}, status=400)
+
+
+# ---------------------------------------------------------------------------
+# Reset picked files
+# ---------------------------------------------------------------------------
+
+def reset_picked_files(request):
+    domain      = request.GET.get('domain', 'Gen')
+    picked_path = _get_domain_cfg(domain)['picked_json']
+    try:
+        _save_picked(picked_path, {})
+        return JsonResponse({'status': 'success', 'message': 'Picked files reset.'})
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)})
+
+
+# ---------------------------------------------------------------------------
+# File listing / download / delete
+# ---------------------------------------------------------------------------
+
+def list_result_files(request):
+    try:
+        files = [f for f in os.listdir(RESULTS_DIR) if f.endswith('.xlsx')]
+        return JsonResponse({'files': files})
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)})
+
+
+def list_uploaded_files(request):
+    try:
+        return JsonResponse({
+            'text_files':     [f for f in os.listdir(DOMAIN_CONFIG['Gen']['text_dir']) if f.endswith('.txt')],
+            'text_files_fin': [f for f in os.listdir(DOMAIN_CONFIG['Fin']['text_dir']) if f.endswith('.txt')],
+            'text_files_med': [f for f in os.listdir(DOMAIN_CONFIG['Med']['text_dir']) if f.endswith('.txt')],
+        })
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)})
+
+
+def download_result_file(request):
+    filename = request.GET.get('filename', '').strip()
+    if not filename:
+        return HttpResponseBadRequest('Missing filename')
+    file_path = os.path.join(RESULTS_DIR, filename)
+    if os.path.exists(file_path):
+        return FileResponse(open(file_path, 'rb'), as_attachment=True)
+    return JsonResponse({'status': 'error', 'message': 'File not found'})
+
+
+@csrf_exempt
+def delete_result_file(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+    filename  = json.loads(request.body).get('filename', '').strip()
+    file_path = os.path.join(RESULTS_DIR, filename)
+    if filename and os.path.exists(file_path):
+        os.remove(file_path)
+        return JsonResponse({'status': 'success'})
+    return JsonResponse({'status': 'error', 'message': 'File not found'})
+
+
+@csrf_exempt
+def delete_upload_file(request):
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
+    data      = json.loads(request.body)
+    filename  = data.get('filename', '').strip()
+    folder    = data.get('folder', '').strip()
+    if not filename or not folder:
+        return JsonResponse({'status': 'error', 'message': 'filename and folder are required'})
+    file_path = os.path.join(settings.BASE_DIR, 'tagproject', folder, filename)
+    if os.path.exists(file_path):
+        os.remove(file_path)
+        return JsonResponse({'status': 'success'})
+    return JsonResponse({'status': 'error', 'message': 'File not found'})
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
 
 @login_required(login_url='')
 def get_annotations(request):
-    """
-    Get annotations from the appropriate Excel file based on domain.
-    Returns the annotations in a format suitable for the validation page.
-    """
-    domain = request.GET.get('domain', 'Gen')
-
+    domain         = request.GET.get('domain', 'Gen')
+    cfg            = _get_domain_cfg(domain)
     processed_file = os.path.join(settings.BASE_DIR, 'tagproject', f'processed_paragraphs_{domain.lower()}.json')
+
     processed_ids = []
     if os.path.exists(processed_file):
         try:
             with open(processed_file, 'r') as f:
                 processed_ids = json.load(f)
-        except:
+        except Exception:
             processed_ids = []
-    
-    # Map domain to filename
-    filename_map = {
-        'Gen': 'annotations_gen.xlsx',
-        'Med': 'annotations_med.xlsx',
-        'Fin': 'annotations_fin.xlsx'
-    }
-    
-    filename = filename_map.get(domain, 'annotations.xlsx')
-    file_path = os.path.join(settings.BASE_DIR, 'tagproject', 'results', filename)
-    
+
+    file_path = cfg['results_file']
+    if not os.path.exists(file_path):
+        return JsonResponse({'status': 'error', 'message': f'Annotation file not found for {domain} domain'})
+
     try:
-        # Check if file exists
-        if not os.path.exists(file_path):
-            return JsonResponse({
-                'status': 'error',
-                'message': f'Annotation file not found for {domain} domain'
-            })
-            
-        # Read Excel file
         df = pd.read_excel(file_path)
-        
-        # Convert dataframe to list of annotations
-        annotations = []
-        
-        # Assign paragraph IDs - FIXED LOGIC
-        paragraph_ids = []
-        current_para_id = 0
-        last_sentence_num = None
-        
+
+        # Assign paragraph IDs: increment whenever sentence_number resets to 0
+        paragraph_ids  = []
+        current_para   = 0
+        last_sent_num  = None
+
         for _, row in df.iterrows():
-            sentence_num = int(row['Sentence Number'])
-            
-            # Start a new paragraph when:
-            # 1. We see sentence number 0 AND
-            # 2. The previous sentence was NOT 0 AND NOT None (beginning of file)
-            if sentence_num == 0 and last_sentence_num is not None and last_sentence_num != 0:
-                current_para_id += 1
-                
-            paragraph_ids.append(current_para_id)
-            last_sentence_num = sentence_num
-            
-        # Add paragraph ID to dataframe
+            snum = int(row['Sentence Number'])
+            if snum == 0 and last_sent_num is not None and last_sent_num != 0:
+                current_para += 1
+            paragraph_ids.append(current_para)
+            last_sent_num = snum
+
         df['paragraph_id'] = paragraph_ids
-        
-        # Group by paragraph_id and sentence_number
-        groups = df.groupby(['paragraph_id', 'Sentence Number'])
-        
-        # Process each group (each sentence)
-        for (para_id, sentence_number), group in groups:
-            sentence_annotations = {}
-            
-            # Process each word in the sentence
-            for i, (_, row) in enumerate(group.iterrows()):
-                word = str(row['Word'])
-                tag = str(row['Tag'])
-                
-                # Add word to the sentence's annotations
-                sentence_annotations[i] = {
-                    'word': word,
-                    'tag': tag
-                }
-                
-            # Create annotation object
+
+        annotations = []
+        for (para_id, sent_num), group in df.groupby(['paragraph_id', 'Sentence Number']):
+            sent_anns = {
+                i: {'word': str(row['Word']), 'tag': str(row['Tag'])}
+                for i, (_, row) in enumerate(group.iterrows())
+            }
             annotations.append({
-                'paragraph_id': int(para_id),
-                'sentence_number': int(sentence_number),
-                'annotations': sentence_annotations
+                'paragraph_id':    int(para_id),
+                'sentence_number': int(sent_num),
+                'annotations':     sent_anns,
             })
-        filtered_annotations = [a for a in annotations if a['paragraph_id'] not in processed_ids]    
-        
-        return JsonResponse({
-            'status': 'success',
-            'annotations': filtered_annotations,
-            'filename': filename
-        })
-    
+
+        filtered = [a for a in annotations if a['paragraph_id'] not in processed_ids]
+
+        return JsonResponse({'status': 'success', 'annotations': filtered, 'filename': os.path.basename(file_path)})
+
     except Exception as e:
-        import traceback
         print(traceback.format_exc())
-        return JsonResponse({
-            'status': 'error',
-            'message': str(e)
-        })
+        return JsonResponse({'status': 'error', 'message': str(e)})
+
 
 @csrf_exempt
 @login_required(login_url='')
 def submit_validation(request):
     if request.method != 'POST':
-        return JsonResponse({'status': 'error', 'message': 'Only POST method is allowed'})
+        return JsonResponse({'status': 'error', 'message': 'POST required'})
 
     try:
-        # Parse the JSON data
-        data = json.loads(request.body)
-        domain = data.get('domain', 'Gen')
-        annotations = data.get('annotations', [])
-        is_valid = data.get('isValid', True)  # Default to valid if not specified
-        processed_paragraphs = data.get('processed_paragraphs', [])
+        data                  = json.loads(request.body)
+        domain                = data.get('domain', 'Gen')
+        annotations           = data.get('annotations', [])
+        is_valid              = data.get('isValid', True)
+        processed_paragraphs  = data.get('processed_paragraphs', [])
+        cfg                   = _get_domain_cfg(domain)
 
+        if not annotations:
+            return JsonResponse({'status': 'error', 'message': 'No annotations provided'})
 
         if processed_paragraphs:
-            store_processed_paragraphs(domain, processed_paragraphs)
+            _store_processed_paragraphs(domain, processed_paragraphs)
 
-        if len(annotations) == 0:
-            return JsonResponse({'status': 'error', 'message': 'No annotations provided'})
-        
-        # Mark these annotations as processed so they don't appear in future validations
-        # This would depend on your annotation storage system
-        # Assume we have a function to mark annotations as processed
-        mark_annotations_as_processed(annotations)
-        
         if is_valid:
-            # Handle valid annotations - save to Excel
-            # output_filename = data.get('filename', 'final_gen.xlsx')
-            if domain == 'Gen':
-                output_path = os.path.join(settings.BASE_DIR, 'output', 'final_gen.xlsx')
-            elif domain == 'Med':
-                output_path = os.path.join(settings.BASE_DIR, 'output', 'final_med.xlsx')
-            elif domain == 'Fin':
-                output_path = os.path.join(settings.BASE_DIR, 'output', 'final_fin.xlsx')
-            
-            # Create output directory if it doesn't exist
+            output_path = cfg['final_file']
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            
-            # Save annotations to Excel file (append if exists)
-            save_annotations_to_excel(annotations, output_path)
-            
-            
-            return JsonResponse({
-                'status': 'success',
-                'message': f'Validation saved successfully'
-            })
+            _save_annotations_to_excel(annotations, output_path)
+            return JsonResponse({'status': 'success', 'message': 'Validation saved.'})
+
         else:
-            # Handle invalid annotations - save to text file
-            text_folder = ""
-            if domain == "Gen":
-                text_folder = os.path.join(settings.BASE_DIR,'tagproject', 'text_files')
-            elif domain == "Med":
-                text_folder = os.path.join(settings.BASE_DIR, '..', 'tagproject', 'text_files_med')
-            elif domain == "Fin":
-                text_folder = os.path.join(settings.BASE_DIR, '..', 'tagproject', 'text_files_fin')
-            
-            # Create directory if it doesn't exist
+            # Invalid — write sentences back as a text file for re-annotation
+            text_folder = cfg['text_dir']
             os.makedirs(text_folder, exist_ok=True)
-            
-            # Generate a unique filename based on timestamp
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            text_file = os.path.join(text_folder, f"invalid_{timestamp}.txt")
-            
-            # Write paragraph content to text file
-            with open(text_file, 'w', encoding='utf-8') as f:
-                
-                
-                for annotation in annotations:
-                
-                    
-                    sorted_words = []
-                    for word_idx in sorted(annotation['annotations'].keys(), key=int):
-                        sorted_words.append(annotation['annotations'][word_idx]['word'])
-                    
-                    paragraph_text = ' '.join(sorted_words)
-                    # Clean up extra spaces around punctuation
-                    paragraph_text = re.sub(r'\s+([,.!?;:])', r'\1', paragraph_text)
-                    
-                    f.write(f"{paragraph_text}\n")
-            
-            return JsonResponse({
-                'status': 'success',
-                'message': f'Invalid annotation saved to text file'
-            })
-            
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            text_file = os.path.join(text_folder, f'invalid_{timestamp}.txt')
+
+            with open(text_file, 'w', encoding='utf-8') as fh:
+                for ann in annotations:
+                    words  = [ann['annotations'][k]['word'] for k in sorted(ann['annotations'].keys(), key=int)]
+                    line   = re.sub(r'\s+([,.!?;:])', r'\1', ' '.join(words))
+                    fh.write(line + '\n')
+
+            return JsonResponse({'status': 'success', 'message': 'Invalid annotation saved for re-annotation.'})
+
     except Exception as e:
-        import traceback
         print(traceback.format_exc())
-        return JsonResponse({
-            'status': 'error',
-            'message': f'Error saving validation: {str(e)}'
-        })
+        return JsonResponse({'status': 'error', 'message': str(e)})
 
-def store_processed_paragraphs(domain, paragraph_ids):
-    """Store processed paragraph IDs in a JSON file to prevent them from showing again"""
-    processed_file = os.path.join(settings.BASE_DIR, 'tagproject', f'processed_paragraphs_{domain.lower()}.json')
-    
-    # Load existing processed IDs
-    existing_ids = []
-    if os.path.exists(processed_file):
-        try:
-            with open(processed_file, 'r') as f:
-                existing_ids = json.load(f)
-        except:
-            existing_ids = []
-    
-    # Add new IDs
-    existing_ids.extend(paragraph_ids)
-    # Remove duplicates
-    existing_ids = list(set(existing_ids))
-    
-    # Save back to file
-    with open(processed_file, 'w') as f:
-        json.dump(existing_ids, f)
-
-# Helper function to mark annotations as processed
-def mark_annotations_as_processed(annotations):
-    """
-    Mark annotations as processed so they don't appear in future validations.
-    This function needs to be implemented based on your data storage system.
-    """
-    # Example implementation - would need to be adjusted for your specific database setup
-    annotation_ids = [ann.get('id') for ann in annotations if 'id' in ann]
-    if annotation_ids:
-        # Assuming you have a model called Annotation with a "processed" field
-        # Annotation.objects.filter(id__in=annotation_ids).update(processed=True)
-        pass  # Replace with actual implementation
-
-# Helper function to save annotations to Excel
-def save_annotations_to_excel(annotations, output_path):
-    """
-    Save annotations to an Excel file.
-    If the file exists, append the new annotations.
-    """
-    # First check if file exists and load existing data if it does
-    existing_data = []
-    try:
-        if os.path.exists(output_path):
-            # Read existing data
-            df = pd.read_excel(output_path)
-            existing_data = df.to_dict('records')
-    except Exception as e:
-        print(f"Error reading existing Excel file: {str(e)}")
-    
-    # Prepare data for Excel export
-    excel_data = []
-    
-    for annotation in annotations:
-        paragraph_id = annotation.get('paragraph_id', '')
-        sentence_number = annotation.get('sentence_number', '')
-        
-        # Process each word in the annotation
-        for word_idx, word_data in annotation.get('annotations', {}).items():
-            word = word_data.get('word', '')
-            tag = word_data.get('tag', 'O')
-            
-            excel_data.append({
-                'paragraph_id': paragraph_id,
-                'sentence_number': sentence_number,
-                'word_index': word_idx,
-                'word': word,
-                'tag': tag
-            })
-    
-    # Combine with existing data
-    all_data = existing_data + excel_data
-    
-    # Convert to DataFrame and save
-    df = pd.DataFrame(all_data)
-    df.to_excel(output_path, index=False)
 
 @login_required(login_url='')
 def skip_annotation(request):
-    """
-    Skip to another annotation set if available.
-    Similar to skip_file but for validation mode.
-    """
-    domain = request.GET.get('domain', 'Gen')
-    current_index = request.GET.get('current', 0)
-    
-    # For now, just return the same annotations but starting from a different point
-    # You could implement more sophisticated logic here if needed
-    
-    # This simply reuses the get_annotations function
+    """Alias to get_annotations — frontend can use current_index if needed."""
     return get_annotations(request)
+
+
+# ---------------------------------------------------------------------------
+# Validation helpers
+# ---------------------------------------------------------------------------
+
+def _store_processed_paragraphs(domain, paragraph_ids):
+    processed_file = os.path.join(settings.BASE_DIR, 'tagproject', f'processed_paragraphs_{domain.lower()}.json')
+    existing = []
+    if os.path.exists(processed_file):
+        try:
+            with open(processed_file, 'r') as f:
+                existing = json.load(f)
+        except Exception:
+            existing = []
+    existing = list(set(existing + paragraph_ids))
+    with open(processed_file, 'w') as f:
+        json.dump(existing, f)
+
+
+def _save_annotations_to_excel(annotations, output_path):
+    existing_records = []
+    if os.path.exists(output_path):
+        try:
+            existing_records = pd.read_excel(output_path).to_dict('records')
+        except Exception as e:
+            print(f'Could not read existing Excel: {e}')
+
+    new_records = []
+    for ann in annotations:
+        para_id  = ann.get('paragraph_id', '')
+        sent_num = ann.get('sentence_number', '')
+        for idx, word_data in ann.get('annotations', {}).items():
+            new_records.append({
+                'paragraph_id':    para_id,
+                'sentence_number': sent_num,
+                'word_index':      idx,
+                'word':            word_data.get('word', ''),
+                'tag':             word_data.get('tag', 'O'),
+            })
+
+    pd.DataFrame(existing_records + new_records).to_excel(output_path, index=False)

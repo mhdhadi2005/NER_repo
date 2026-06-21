@@ -1,4 +1,6 @@
 from django.db import models
+from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 
 
 class TagManager(models.Model):
@@ -12,8 +14,32 @@ class TagManager(models.Model):
 
 class Admin(models.Model):
     username = models.CharField(max_length=50)
-    password = models.CharField(max_length=20)
+    password = models.CharField(max_length=128)
     last_login = models.DateTimeField(null=True, blank=True)
+    super_admin = models.ForeignKey('SuperAdmin', null=True, blank=True, on_delete=models.CASCADE, related_name='admins')
+
+    def __str__(self):
+        return self.username
+
+
+class SuperAdmin(models.Model):
+    username = models.CharField(max_length=50, unique=True)
+    password = models.CharField(max_length=128)
+    last_login = models.DateTimeField(null=True, blank=True)
+
+    def clean(self):
+        if SuperAdmin.objects.exclude(pk=self.pk).exists():
+            raise ValidationError('Only one SuperAdmin is allowed.')
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"SuperAdmin: {self.username}"
+
+# Associate existing Admins to a SuperAdmin (optional)
+# Add a foreign key field dynamically if migrations are applied
 
 class Annotators(models.Model):
     ID = models.IntegerField(primary_key=True)
@@ -35,3 +61,26 @@ class Validators(models.Model):
     
     class Meta:
         db_table = 'validators'
+
+
+# Auth-based profile to replace plain-text Admin usage
+User = get_user_model()
+
+
+class AdminProfile(models.Model):
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='admin_profile')
+    # which super admin (auth user) manages this admin
+    super_admin = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='admins_under')
+
+    def clean(self):
+        if self.super_admin and not self.super_admin.is_superuser:
+            raise ValidationError({'super_admin': 'The linked super admin must be a Django superuser.'})
+        if self.user_id and self.user.is_superuser:
+            raise ValidationError({'user': 'Super admins cannot also be regular admin profiles.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"AdminProfile({self.user.username})"
